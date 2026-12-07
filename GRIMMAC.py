@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""
-GRIMMAC.py — смена MAC, hostname и IP для сетевых интерфейсов.
-ОДИН ФАЙЛ: баннер GRIMMAC + утилита, без внешних зависимостей.
 
-Функции (выбираются в меню):
-  1. Смена MAC-адреса (случайный локальный unicast)
-  2. Смена hostname (hostnamectl set-hostname)
-  3. Смена IP (ip addr add/del, статический или DHCP)
-  4. Ротация MAC по интервалу (цикл с откатом по Ctrl+C)
-
-Только stdlib. Требует root. Логотип GRIMMAC встроен.
-"""
 
 import argparse
 import atexit
