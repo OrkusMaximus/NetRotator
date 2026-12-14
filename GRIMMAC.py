@@ -10,9 +10,6 @@ import signal
 import subprocess
 import sys
 import time
-
-# Логотип Malstrem: 37 строк (как в F:/Malstrem.txt, с сохранением отступов)
-# Обновлён 2026-12-05: версия Орка сдвинута влево, кавычки убраны, пробелы сохранены
 _LOGO = [
     "              :**##*###+",
     "            +#@@###########+:",
@@ -53,7 +50,6 @@ _LOGO = [
     "                 +*:",
 ]
 
-# Блочный шрифт названия (5x5 + разделитель 2 колонки)
 _FONT = {
     "A": [" ### ", "#   #", "#####", "#   #", "#   #"],
     "B": ["#### ", "#   #", "###  ", "#   #", "#### "],
@@ -133,22 +129,21 @@ def banner(version=None, extra=None, title="GRIMMAC"):
     center = W / 2.0
     out = []
 
-    # Логотип: ВСЕ строки должны быть одинаковой длины (30), 
-    # потом центрируем как единый блок
+
     logo_width = max(len(l) for l in _LOGO)
     for row in _LOGO:
-        # Дополняем строку до единой ширины логотипа
+
         padded = row.ljust(logo_width)
-        # Центрируем весь логотип в блоке
+   
         left = max(0, int(round(center - logo_width / 2.0)))
         out.append((" " * left + padded).ljust(W))
 
-    # Название: центрируем по ширине блока
+
     for r in _block_text(title):
         left = max(0, int(round(center - len(r) / 2.0)))
         out.append((" " * left + r).ljust(W))
 
-    # Разделитель + параметры (опционально)
+
     sub = [x for x in (version, extra) if x]
     if sub:
         out.append("=" * W)
@@ -157,7 +152,6 @@ def banner(version=None, extra=None, title="GRIMMAC"):
         out.append((" " * sleft + subline).ljust(W))
 
     return out
-
 
 import argparse
 import atexit
