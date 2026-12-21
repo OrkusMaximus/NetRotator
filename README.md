@@ -1,69 +1,3 @@
-# NetRotator / GRIMMAC
-
-**GRIMMAC** is a standalone tool for changing network identities on Linux:
-MAC address, hostname, and IPv4, plus periodic MAC rotation by interval.
-Single file `GRIMMAC.py`, only Python 3 standard library, no dependencies.
-
-## Features
-
-- **MAC change** - random (unicast, locally administered) or manual.
-  down -> address -> up with 3 attempts and verification via sysfs (workaround for
-  rtw88/rtl88 driver family MAC restore defect).
-- **Hostname change** - random (RFC 1123) or manual, via `hostnamectl`.
-- **IP change** - static IPv4 or DHCP release+renew.
-  By default flushes all IPv4 of interface; `--keep-others` flag preserves
-  secondary addresses (added manually via `ip addr add`).
-- **MAC rotation by timer** - interval >= 5s (protection against MAC flood that
-  breaks association), optional DHCP renew after each change, auto-rollback of
-  original MAC on stop (Ctrl+C / SIGTERM / 5 failures in row).
-- **Rollback** - session state in `/run/grimmac/session.json` (tmpfs: survives
-  `kill -9`, does not survive reboot). On start menu offers emergency rollback;
-  in CLI mode - `--restore` (MAC and hostname from state, IP via DHCP renew).
-- **Status** - full interface identity: MAC (+ hardware, if different),
-  all IPv4 with secondary mark, hostname, NetworkManager state.
-
-## Requirements
-
-- Linux, Python 3.8+
-- root (for identity change; `--list` and `--status` work without root)
-- `ip` (iproute2); for DHCP - NetworkManager, dhcpcd or dhclient (auto-select)
-- With NetworkManager taken into account: during rotation interface is temporarily
-  set to `managed=no`, otherwise NM overwrites MAC; after - restoration.
-
-## Installation
-
-```bash
-git clone https://github.com/OrkusMaximus/NetRotator.git
-cd NetRotator
-chmod +x GRIMMAC.py
-# optional:
-sudo install -m 755 GRIMMAC.py /usr/local/bin/grimmac
-```
-
-## Usage
-
-### Interactive menu (no arguments)
-
-```bash
-sudo python3 GRIMMAC.py
-```
-
-Menu: MAC / hostname / IP change, rotation, status, rollback.
-
-### CLI mode
-
-```bash
-sudo python3 GRIMMAC.py --mac random          # random MAC
-sudo python3 GRIMMAC.py --mac 00:11:22:33:44:55  # specific MAC
-sudo python3 GRIMMAC.py --hostname myhost     # specific hostname
-sudo python3 GRIMMAC.py --ip 192.168.1.100/24 # static IP
-sudo python3 GRIMMAC.py --rotate 60           # MAC rotation every 60s
-sudo python3 GRIMMAC.py --status              # show current identity
-sudo python3 GRIMMAC.py --restore             # rollback to original
-```
-
----
-
 # NetRotator / GRIMMAC (Русский)
 
 **GRIMMAC** - самодостаточный инструмент смены сетевых идентичностей на Linux:
@@ -126,4 +60,70 @@ sudo python3 GRIMMAC.py --ip 192.168.1.100/24 # статический IP
 sudo python3 GRIMMAC.py --rotate 60           # ротация MAC каждые 60с
 sudo python3 GRIMMAC.py --status              # показать текущую идентичность
 sudo python3 GRIMMAC.py --restore             # откат к исходной
+```
+
+---
+
+# NetRotator / GRIMMAC (English)
+
+**GRIMMAC** is a standalone tool for changing network identities on Linux:
+MAC address, hostname, and IPv4, plus periodic MAC rotation by interval.
+Single file `GRIMMAC.py`, only Python 3 standard library, no dependencies.
+
+## Features
+
+- **MAC change** - random (unicast, locally administered) or manual.
+  down -> address -> up with 3 attempts and verification via sysfs (workaround for
+  rtw88/rtl88 driver family MAC restore defect).
+- **Hostname change** - random (RFC 1123) or manual, via `hostnamectl`.
+- **IP change** - static IPv4 or DHCP release+renew.
+  By default flushes all IPv4 of interface; `--keep-others` flag preserves
+  secondary addresses (added manually via `ip addr add`).
+- **MAC rotation by timer** - interval >= 5s (protection against MAC flood that
+  breaks association), optional DHCP renew after each change, auto-rollback of
+  original MAC on stop (Ctrl+C / SIGTERM / 5 failures in row).
+- **Rollback** - session state in `/run/grimmac/session.json` (tmpfs: survives
+  `kill -9`, does not survive reboot). On start menu offers emergency rollback;
+  in CLI mode - `--restore` (MAC and hostname from state, IP via DHCP renew).
+- **Status** - full interface identity: MAC (+ hardware, if different),
+  all IPv4 with secondary mark, hostname, NetworkManager state.
+
+## Requirements
+
+- Linux, Python 3.8+
+- root (for identity change; `--list` and `--status` work without root)
+- `ip` (iproute2); for DHCP - NetworkManager, dhcpcd or dhclient (auto-select)
+- With NetworkManager taken into account: during rotation interface is temporarily
+  set to `managed=no`, otherwise NM overwrites MAC; after - restoration.
+
+## Installation
+
+```bash
+git clone https://github.com/OrkusMaximus/NetRotator.git
+cd NetRotator
+chmod +x GRIMMAC.py
+# optional:
+sudo install -m 755 GRIMMAC.py /usr/local/bin/grimmac
+```
+
+## Usage
+
+### Interactive menu (no arguments)
+
+```bash
+sudo python3 GRIMMAC.py
+```
+
+Menu: MAC / hostname / IP change, rotation, status, rollback.
+
+### CLI mode
+
+```bash
+sudo python3 GRIMMAC.py --mac random          # random MAC
+sudo python3 GRIMMAC.py --mac 00:11:22:33:44:55  # specific MAC
+sudo python3 GRIMMAC.py --hostname myhost     # specific hostname
+sudo python3 GRIMMAC.py --ip 192.168.1.100/24 # static IP
+sudo python3 GRIMMAC.py --rotate 60           # MAC rotation every 60s
+sudo python3 GRIMMAC.py --status              # show current identity
+sudo python3 GRIMMAC.py --restore             # rollback to original
 ```
