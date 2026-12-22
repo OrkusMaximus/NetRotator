@@ -118,6 +118,17 @@ _FONT = {
 }
 
 
+# ============================== Maelstrom palette ==============================
+# truecolor ANSI; off when stdout is not a TTY or NO_COLOR is set
+if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+    MAEL_RED = "\033[38;2;255;26;26m"      # #ff1a1a
+    MAEL_INDIGO = "\033[38;2;106;90;255m"  # #6a5aff
+    MAEL_TEXT = "\033[38;2;232;224;224m"   # #e8e0e0
+    MAEL_RESET = "\033[0m"
+else:
+    MAEL_RED = MAEL_INDIGO = MAEL_TEXT = MAEL_RESET = ""
+
+
 def _block_text(text):
     rows = ["", "", "", "", ""]
     for n, ch in enumerate(text.upper()):
@@ -140,22 +151,26 @@ def banner(version=None, extra=None, title="GRIMMAC"):
     logo_width = max(len(l) for l in _LOGO)
     for row in _LOGO:
         left = max(0, int(round(center - logo_width / 2.0)))
-        out.append((" " * left + row.ljust(logo_width)).ljust(W))
+        out.append(MAEL_INDIGO + (" " * left + row.ljust(logo_width)).ljust(W) + MAEL_RESET)
     for r in _block_text(title):
         left = max(0, int(round(center - len(r) / 2.0)))
-        out.append((" " * left + r).ljust(W))
+        out.append(MAEL_RED + (" " * left + r).ljust(W) + MAEL_RESET)
     sub = [x for x in (version, extra) if x]
     if sub:
-        out.append("=" * W)
+        out.append(MAEL_TEXT + "=" * W + MAEL_RESET)
         subline = "  |  ".join(sub)
         sleft = max(0, int(round(center - len(subline) / 2.0)))
-        out.append((" " * sleft + subline).ljust(W))
+        out.append(MAEL_TEXT + (" " * sleft + subline).ljust(W) + MAEL_RESET)
+    # Maelstrom splash — first line (convention: all projects)
+    splash = "▓▒░ MAELSTROM ░▒▓"
+    spl = max(0, int(round(center - len(splash) / 2.0)))
+    out.insert(0, MAEL_RED + (" " * spl + splash).ljust(W) + MAEL_RESET)
     return out
 
 
 # ============================== Константы ==============================
 
-VERSION = "v1.3"
+VERSION = "v1.4"
 STATE_DIR = "/run/grimmac"          # tmpfs: переживает kill -9, но не ребут
 STATE_FILE = os.path.join(STATE_DIR, "session.json")
 IFACE_SAFE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
@@ -190,11 +205,11 @@ def run(cmd, check=True, timeout=30):
 
 
 def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    print(f"{MAEL_INDIGO}[{time.strftime('%H:%M:%S')}]{MAEL_RESET} {msg}", flush=True)
 
 
 def die(msg, code=1):
-    print(f"[ОШИБКА] {msg}", file=sys.stderr, flush=True)
+    print(f"{MAEL_RED}[ОШИБКА]{MAEL_RESET} {msg}", file=sys.stderr, flush=True)
     sys.exit(code)
 
 
@@ -283,7 +298,7 @@ def get_ipv4_list(iface):
 
 def status_report(iface):
     """Полная идентичность интерфейса: MAC (+ HW), IPv4, hostname, NM."""
-    print(f"\n=== {iface} ===")
+    print(f"\n{MAEL_INDIGO}=== {iface} ==={MAEL_RESET}")
     try:
         print(f"MAC:   {read_mac(iface)}")
         hw = perm_mac(iface)
@@ -305,7 +320,7 @@ def status_report(iface):
 
 
 def list_interfaces():
-    """Беспроводные优先; если нет — все кроме lo. Без subprocess."""
+    """Беспроводные в приоритете; если нет — все кроме lo. Без subprocess."""
     try:
         names = sorted(os.listdir("/sys/class/net"))
     except OSError:
@@ -787,7 +802,7 @@ def main_menu():
         restore_from_state(interactive=True)
 
     while True:
-        print("\n=== ГЛАВНОЕ МЕНЮ ===")
+        print(f"\n{MAEL_INDIGO}=== ГЛАВНОЕ МЕНЮ ==={MAEL_RESET}")
         print("  1. Смена MAC")
         print("  2. Смена hostname")
         print("  3. Смена IP")
