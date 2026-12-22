@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GRIMMAC v1.3 — смена MAC / hostname / IP + ротация MAC.
+"""GRIMMAC v1.5 — смена MAC / hostname / IP + ротация MAC.
 
 Без аргументов — интерактивное меню (откат MAC при выходе).
 CLI-режим — изменения сохраняются, откат по --restore.
@@ -17,6 +17,8 @@ CLI-режим — изменения сохраняются, откат по --
     grimmac.py -i wlan0 --status
 """
 
+from __future__ import annotations
+
 import argparse
 import atexit
 import ipaddress
@@ -30,6 +32,33 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
+from typing import Optional
+
+# ============================== Константы ==============================
+
+VERSION = "1.5"
+STATE_DIR = "/run/grimmac"
+STATE_FILE = os.path.join(STATE_DIR, "session.json")
+
+IFACE_SAFE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
+MAC_RE = re.compile(r"^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
+HOSTNAME_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+ROTATE_MIN_INTERVAL = 5
+SET_MAC_RETRIES = 3
+SET_MAC_BASE_DELAY = 0.4
+SET_MAC_DELAY_STEP = 0.2
+ROTATE_FAIL_LIMIT = 5
+
+ADJECTIVES = [
+    "quiet", "amber", "rusty", "hollow", "pale", "iron", "swift", "grey",
+    "distant", "cold", "rough", "violet", "sparse", "north", "urban",
+]
+NOUNS = [
+    "harbor", "lantern", "cedar", "thicket", "meridian", "cobalt",
+    "quarry", "tundra", "atrium", "pegasus", "anvil", "basalt",
+]
 
 # ============================== Баннер ==============================
 
@@ -73,7 +102,7 @@ _LOGO = [
     "                 +*:",
 ]
 
-_FONT = {
+_FONT: dict[str, list[str]] = {
     "A": [" ### ", "#   #", "#####", "#   #", "#   #"],
     "B": ["#### ", "#   #", "###  ", "#   #", "#### "],
     "C": [" ####", "#    ", "#    ", "#    ", " ####"],
@@ -117,264 +146,330 @@ _FONT = {
     "=": ["     ", "#####", "     ", "#####", "     "],
 }
 
+# ============================== Цвета (Maelstrom palette) ==============================
 
-# ============================== Maelstrom palette ==============================
-# truecolor ANSI; off when stdout is not a TTY or NO_COLOR is set
-if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
-    MAEL_RED = "\033[38;2;255;26;26m"      # #ff1a1a
-    MAEL_INDIGO = "\033[38;2;106;90;255m"  # #6a5aff
-    MAEL_TEXT = "\033[38;2;232;224;224m"   # #e8e0e0
-    MAEL_RESET = "\033[0m"
+_USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+if _USE_COLOR:
+    C_RED = "\033[38;2;255;26;26m"
+    C_INDIGO = "\033[38;2;106;90;255m"
+    C_TEXT = "\033[38;2;232;224;224m"
+    C_GREEN = "\033[38;2;80;220;100m"
+    C_YELLOW = "\033[38;2;240;200;60m"
+    C_RESET = "\033[0m"
 else:
-    MAEL_RED = MAEL_INDIGO = MAEL_TEXT = MAEL_RESET = ""
+    C_RED = C_INDIGO = C_TEXT = C_GREEN = C_YELLOW = C_RESET = ""
 
 
-def _block_text(text):
-    rows = ["", "", "", "", ""]
-    for n, ch in enumerate(text.upper()):
-        g = _FONT.get(ch, _FONT[" "])
-        pad = "  " if n else ""
-        for i in range(5):
-            rows[i] += pad + g[i]
+# ============================== Banner rendering ==============================
+
+def _block_text(text: str) -> list[str]:
+    """Рендер текста в блочный шрифт (5 строк)."""
+    rows = [""] * 5
+    for i, ch in enumerate(text.upper()):
+        glyph = _FONT.get(ch, _FONT[" "])
+        pad = "  " if i else ""
+        for r in range(5):
+            rows[r] += pad + glyph[r]
     return rows
 
 
-def banner_width(title="GRIMMAC"):
-    return max(max(len(l) for l in _LOGO),
-               max(len(r) for r in _block_text(title)), 50)
+def _center(text: str, width: float) -> int:
+    return max(0, int(round(width / 2.0 - len(text) / 2.0)))
 
 
-def banner(version=None, extra=None, title="GRIMMAC"):
-    W = banner_width(title)
+def render_banner(version: str | None = None, extra: str | None = None,
+                  title: str = "GRIMMAC") -> list[str]:
+    """Полный баннер с логотипом, заголовком и подписью."""
+    block_rows = _block_text(title)
+    W = max(
+        max(len(line) for line in _LOGO),
+        max(len(row) for row in block_rows),
+        50,
+    )
     center = W / 2.0
-    out = []
-    logo_width = max(len(l) for l in _LOGO)
-    for row in _LOGO:
-        left = max(0, int(round(center - logo_width / 2.0)))
-        out.append(MAEL_INDIGO + (" " * left + row.ljust(logo_width)).ljust(W) + MAEL_RESET)
-    for r in _block_text(title):
-        left = max(0, int(round(center - len(r) / 2.0)))
-        out.append(MAEL_RED + (" " * left + r).ljust(W) + MAEL_RESET)
-    sub = [x for x in (version, extra) if x]
-    if sub:
-        out.append(MAEL_TEXT + "=" * W + MAEL_RESET)
-        subline = "  |  ".join(sub)
-        sleft = max(0, int(round(center - len(subline) / 2.0)))
-        out.append(MAEL_TEXT + (" " * sleft + subline).ljust(W) + MAEL_RESET)
-    # Maelstrom splash — first line (convention: all projects)
+    logo_w = max(len(line) for line in _LOGO)
+    out: list[str] = []
+
+    # Splash
     splash = "▓▒░ MAELSTROM ░▒▓"
-    spl = max(0, int(round(center - len(splash) / 2.0)))
-    out.insert(0, MAEL_RED + (" " * spl + splash).ljust(W) + MAEL_RESET)
+    out.append(f"{C_RED}{' ' * _center(splash, W)}{splash}{' ' * W}{C_RESET}")
+
+    # Logo
+    for row in _LOGO:
+        left = max(0, int(round(center - logo_w / 2.0)))
+        out.append(f"{C_INDIGO}{' ' * left + row.ljust(logo_w)}{' ' * W}{C_RESET}")
+
+    # Title
+    for row in block_rows:
+        left = _center(row, W)
+        out.append(f"{C_RED}{' ' * left}{row}{' ' * W}{C_RESET}")
+
+    # Subtitle
+    parts = [x for x in (version, extra) if x]
+    if parts:
+        out.append(f"{C_TEXT}{'=' * W}{C_RESET}")
+        subline = "  |  ".join(parts)
+        sleft = _center(subline, W)
+        out.append(f"{C_TEXT}{' ' * sleft}{subline}{' ' * W}{C_RESET}")
+
     return out
 
 
-# ============================== Константы ==============================
+# ============================== Session State ==============================
 
-VERSION = "v1.4"
-STATE_DIR = "/run/grimmac"          # tmpfs: переживает kill -9, но не ребут
-STATE_FILE = os.path.join(STATE_DIR, "session.json")
-IFACE_SAFE = re.compile(r"^[A-Za-z0-9._-]{1,15}$")
-MAC_RE = re.compile(r"^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
+@dataclass
+class SessionState:
+    """Состояние текущей сессии (исходные значения для отката)."""
 
-ADJ = ["quiet", "amber", "rusty", "hollow", "pale", "iron", "swift", "grey",
-       "distant", "cold", "rough", "violet", "sparse", "north", "urban"]
-NOUN = ["harbor", "lantern", "cedar", "thicket", "meridian", "cobalt",
-        "quarry", "tundra", "atrium", "pegasus", "anvil", "basalt"]
+    original_macs: dict[str, str] = field(default_factory=dict)
+    modified_ips: set[str] = field(default_factory=set)
+    original_hostname: Optional[str] = None
+    auto_restore: bool = False
 
-# Исходные значения этой сессии (для отката).
-_session_macs = {}          # {iface: исходный MAC}
-_session_ips = set()        # интерфейсы, где менялся IP (для --restore)
-_session_hostname = None    # исходный hostname
-_auto_restore = False       # True только в интерактивном меню
+    def save(self) -> None:
+        """Атомарная запись состояния в /run (tmpfs)."""
+        try:
+            if not self.original_macs and not self.original_hostname and not self.modified_ips:
+                self.clear_file()
+                return
+            os.makedirs(STATE_DIR, exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            data = {
+                "macs": self.original_macs,
+                "hostname": self.original_hostname,
+                "ips": sorted(self.modified_ips),
+            }
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, STATE_FILE)
+        except OSError as e:
+            log_warn(f"состояние не сохранено: {e}")
+
+    @classmethod
+    def load(cls) -> Optional[dict]:
+        """Загрузить состояние из файла (если есть)."""
+        try:
+            with open(STATE_FILE) as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def adopt(self, data: dict) -> None:
+        """Перенести данные из прошлой сессии в текущую."""
+        for iface, mac in (data.get("macs") or {}).items():
+            self.original_macs.setdefault(iface, mac)
+        for iface in (data.get("ips") or []):
+            self.modified_ips.add(iface)
+        if data.get("hostname") and self.original_hostname is None:
+            self.original_hostname = data["hostname"]
+
+    @staticmethod
+    def clear_file() -> None:
+        try:
+            os.remove(STATE_FILE)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log_warn(f"не удалён {STATE_FILE}: {e}")
 
 
-# ============================== Базовые утилиты ==============================
+# Глобальное состояние сессии
+_session = SessionState()
 
-def run(cmd, check=True, timeout=30):
-    """subprocess с внятной ошибкой (stderr внутри) и таймаутом."""
+
+# ============================== Утилиты вывода ==============================
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"{C_INDIGO}[{ts}]{C_RESET} {msg}", flush=True)
+
+
+def log_ok(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"{C_GREEN}[{ts} ✓]{C_RESET} {msg}", flush=True)
+
+
+def log_warn(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"{C_YELLOW}[{ts} ⚠]{C_RESET} {msg}", flush=True)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"{C_RED}[ОШИБКА]{C_RESET} {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def need_root() -> None:
+    if os.geteuid() != 0:
+        die("требуются права root (запустите через sudo)")
+
+
+# ============================== Subprocess ==============================
+
+def run(cmd: list[str], *, check: bool = True, timeout: int = 30) -> Optional[subprocess.CompletedProcess]:
+    """Выполнить команду с обработкой ошибок и таймаутом."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         if check:
             raise RuntimeError(f"таймаут {timeout}с: {' '.join(cmd)}")
         return None
-    if check and p.returncode != 0:
-        detail = p.stderr.strip() or p.stdout.strip() or "без вывода"
-        raise RuntimeError(f"{' '.join(cmd)} → код {p.returncode}: {detail}")
-    return p
-
-
-def log(msg):
-    print(f"{MAEL_INDIGO}[{time.strftime('%H:%M:%S')}]{MAEL_RESET} {msg}", flush=True)
-
-
-def die(msg, code=1):
-    print(f"{MAEL_RED}[ОШИБКА]{MAEL_RESET} {msg}", file=sys.stderr, flush=True)
-    sys.exit(code)
-
-
-def need_root():
-    if os.geteuid() != 0:
-        die("нужны права root")
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "без вывода"
+        raise RuntimeError(f"{' '.join(cmd)} → код {result.returncode}: {detail}")
+    return result
 
 
 # ============================== sysfs / сеть ==============================
 
-def _sys_read(iface, name):
-    with open(f"/sys/class/net/{iface}/{name}") as f:
+def _sysfs_read(iface: str, attr: str) -> str:
+    path = f"/sys/class/net/{iface}/{attr}"
+    with open(path) as f:
         return f.read().strip()
 
 
-def read_mac(iface):
-    return _sys_read(iface, "address").lower()
+def read_mac(iface: str) -> str:
+    """Текущий MAC-адрес интерфейса."""
+    return _sysfs_read(iface, "address").lower()
 
 
-def perm_mac(iface):
-    """Аппаратный MAC (есть не у всех драйверов)."""
+def perm_mac(iface: str) -> Optional[str]:
+    """Аппаратный (burned-in) MAC, если доступен."""
     try:
-        return _sys_read(iface, "perm_address").lower()
+        return _sysfs_read(iface, "perm_address").lower()
     except OSError:
         return None
 
 
-def iface_admin_up(iface):
-    """Административное состояние (IFF_UP), а не наличие operstate."""
+def iface_is_up(iface: str) -> bool:
+    """Административное состояние (IFF_UP flag)."""
     try:
-        return bool(int(_sys_read(iface, "flags"), 16) & 0x1)
+        return bool(int(_sysfs_read(iface, "flags"), 16) & 0x1)
     except (OSError, ValueError):
         return True
 
 
-def iface_exists(iface):
+def iface_exists(iface: str) -> bool:
+    """Существует ли интерфейс в системе."""
     return bool(IFACE_SAFE.match(iface)) and os.path.isdir(f"/sys/class/net/{iface}")
 
 
-def get_hostname():
+def get_hostname() -> str:
     return socket.gethostname()
 
 
-def get_ip(iface):
-    """Первый IPv4 интерфейса (JSON iproute2, фолбэк на текстовый вывод)."""
-    p = run(["ip", "-j", "-4", "addr", "show", "dev", iface], check=False)
-    if p and p.returncode == 0 and p.stdout.strip():
+def get_ip(iface: str) -> Optional[str]:
+    """Первый IPv4-адрес интерфейса."""
+    result = run(["ip", "-j", "-4", "addr", "show", "dev", iface], check=False)
+    if result and result.returncode == 0 and result.stdout.strip():
         try:
-            for it in json.loads(p.stdout):
-                for a in it.get("addr_info", []):
-                    if a.get("family") == "inet" and a.get("local"):
-                        return a["local"]
-            return None
+            for entry in json.loads(result.stdout):
+                for addr_info in entry.get("addr_info", []):
+                    if addr_info.get("family") == "inet" and addr_info.get("local"):
+                        return addr_info["local"]
         except json.JSONDecodeError:
             pass
-    p = run(["ip", "-4", "-o", "addr", "show", "dev", iface], check=False)
-    if p and p.returncode == 0:
-        for line in p.stdout.splitlines():
+    # Фолбэк: текстовый парсинг
+    result = run(["ip", "-4", "-o", "addr", "show", "dev", iface], check=False)
+    if result and result.returncode == 0:
+        for line in result.stdout.splitlines():
             parts = line.split()
             if "inet" in parts:
-                i = parts.index("inet")
-                if i + 1 < len(parts):
-                    return parts[i + 1].split("/")[0]
+                idx = parts.index("inet")
+                if idx + 1 < len(parts):
+                    return parts[idx + 1].split("/")[0]
     return None
 
 
-def get_ipv4_list(iface):
-    """Все IPv4 интерфейса: [(адрес/префикс, 'global'|'secondary'), ...].
+@dataclass
+class AddrInfo:
+    """Информация об IPv4-адресе."""
+    address: str  # addr/prefix
+    kind: str     # "global" | "secondary"
 
-    'secondary' — адрес, добавленный вручную (ip addr add) поверх другого;
-    ядро помечает его флагом secondary=true (scope при этом global).
-    """
-    p = run(["ip", "-j", "-4", "addr", "show", "dev", iface], check=False)
-    out = []
-    if p and p.returncode == 0 and p.stdout.strip():
+
+def get_ipv4_list(iface: str) -> list[AddrInfo]:
+    """Все IPv4-адреса интерфейса с типом (global/secondary)."""
+    result = run(["ip", "-j", "-4", "addr", "show", "dev", iface], check=False)
+    addresses: list[AddrInfo] = []
+    if result and result.returncode == 0 and result.stdout.strip():
         try:
-            for it in json.loads(p.stdout):
-                for a in it.get("addr_info", []):
-                    if a.get("family") == "inet" and a.get("local"):
-                        kind = "secondary" if a.get("secondary") else "global"
-                        out.append((f"{a['local']}/{a.get('prefixlen', 0)}", kind))
+            for entry in json.loads(result.stdout):
+                for addr_info in entry.get("addr_info", []):
+                    if addr_info.get("family") == "inet" and addr_info.get("local"):
+                        kind = "secondary" if addr_info.get("secondary") else "global"
+                        prefix = addr_info.get("prefixlen", 0)
+                        addresses.append(AddrInfo(
+                            address=f"{addr_info['local']}/{prefix}",
+                            kind=kind,
+                        ))
         except json.JSONDecodeError:
             pass
-    return out
+    return addresses
 
 
-def status_report(iface):
-    """Полная идентичность интерфейса: MAC (+ HW), IPv4, hostname, NM."""
-    print(f"\n{MAEL_INDIGO}=== {iface} ==={MAEL_RESET}")
-    try:
-        print(f"MAC:   {read_mac(iface)}")
-        hw = perm_mac(iface)
-        if hw:
-            print(f"HW MAC: {hw}" + ("" if hw == read_mac(iface) else "  (отличается — смена MAC активна)"))
-    except OSError as e:
-        print(f"MAC:   н/д ({e})")
-    for addr, scope in get_ipv4_list(iface):
-        mark = "" if scope == "global" else "  [добавлен вручную]"
-        print(f"IPv4:  {addr}{mark}")
-    if not get_ipv4_list(iface):
-        print("IPv4:  нет")
-    print(f"hostname: {get_hostname()}")
-    states = nm_states()
-    if states.get(iface) not in (None, "unmanaged", "unavailable"):
-        print(f"NM:      управляется NetworkManager ({states[iface]})")
-    else:
-        print("NM:      не управляется NetworkManager")
-
-
-def list_interfaces():
-    """Беспроводные в приоритете; если нет — все кроме lo. Без subprocess."""
+def list_interfaces() -> list[str]:
+    """Список сетевых интерфейсов (wireless в приоритете)."""
     try:
         names = sorted(os.listdir("/sys/class/net"))
     except OSError:
         return []
-    ifaces = [n for n in names if n != "lo" and IFACE_SAFE.match(n)]
-    wireless = [n for n in ifaces
-                if os.path.exists(f"/sys/class/net/{n}/wireless")
-                or os.path.exists(f"/sys/class/net/{n}/phy80211")]
-    return wireless or ifaces
+    all_ifaces = [n for n in names if n != "lo" and IFACE_SAFE.match(n)]
+    wireless = [
+        n for n in all_ifaces
+        if os.path.exists(f"/sys/class/net/{n}/wireless")
+        or os.path.exists(f"/sys/class/net/{n}/phy80211")
+    ]
+    return wireless or all_ifaces
 
 
-# ---------- NetworkManager ----------
+# ============================== NetworkManager ==============================
 
-def nm_running():
+def nm_running() -> bool:
+    """NetworkManager запущен и отвечает?"""
     if not shutil.which("nmcli"):
         return False
-    p = run(["nmcli", "-t", "-f", "RUNNING", "general"], check=False, timeout=5)
-    return bool(p and p.returncode == 0 and p.stdout.strip() == "running")
+    result = run(["nmcli", "-t", "-f", "RUNNING", "general"], check=False, timeout=5)
+    return bool(result and result.returncode == 0 and result.stdout.strip() == "running")
 
 
-def nm_states():
+def nm_states() -> dict[str, str]:
+    """Состояния устройств по данным NM: {iface: state}."""
     if not nm_running():
         return {}
-    p = run(["nmcli", "-t", "-f", "DEVICE,STATE", "device", "status"],
-            check=False, timeout=5)
-    states = {}
-    if p and p.returncode == 0:
-        for line in p.stdout.splitlines():
+    result = run(["nmcli", "-t", "-f", "DEVICE,STATE", "device", "status"],
+                 check=False, timeout=5)
+    states: dict[str, str] = {}
+    if result and result.returncode == 0:
+        for line in result.stdout.splitlines():
             dev, _, state = line.partition(":")
             states[dev] = state
     return states
 
 
-def nm_managed(iface):
+def nm_managed(iface: str) -> bool:
+    """Управляется ли интерфейс через NetworkManager."""
     return nm_states().get(iface, "unmanaged") not in ("unmanaged", "unavailable")
 
 
-# ============================== Валидация / генерация ==============================
+# ============================== Валидация и генерация ==============================
 
-def normalize_mac(mac):
-    """Lowercase + unicast + не нулевой. None если невалиден."""
+def normalize_mac(mac: str) -> Optional[str]:
+    """Валидировать и нормализовать MAC. None если невалиден."""
     mac = mac.strip().lower()
     if not MAC_RE.match(mac):
         return None
-    first = int(mac[:2], 16)
-    if first & 0x01:            # multicast/broadcast
+    first_byte = int(mac[:2], 16)
+    if first_byte & 0x01:  # multicast/broadcast
         return None
     if mac == "00:00:00:00:00:00":
         return None
     return mac
 
 
-def gen_mac(rng, avoid=None):
-    """Unicast + locally administered; не повторяет avoid."""
+def gen_mac(rng: random.SystemRandom, avoid: str | None = None) -> str:
+    """Случайный unicast + locally administered MAC."""
     while True:
         b0 = (rng.randrange(256) & 0xFE) | 0x02
         octets = [b0] + [rng.randrange(256) for _ in range(5)]
@@ -383,251 +478,100 @@ def gen_mac(rng, avoid=None):
             return mac
 
 
-def normalize_hostname(name):
-    """RFC 1123: метки a-z0-9-, без дефиса по краям, <=63 на метку."""
+def normalize_hostname(name: str) -> Optional[str]:
+    """Валидировать hostname по RFC 1123."""
     name = name.strip().lower()
     if not name or len(name) > 253:
         return None
     for label in name.split("."):
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label):
+        if not HOSTNAME_LABEL_RE.fullmatch(label):
             return None
     return name
 
 
-def gen_hostname(rng):
-    name = f"{rng.choice(ADJ)}-{rng.choice(NOUN)}"
+def gen_hostname(rng: random.SystemRandom) -> str:
+    """Случайный hostname вида adj-noun[-NN]."""
+    name = f"{rng.choice(ADJECTIVES)}-{rng.choice(NOUNS)}"
     if rng.random() < 0.5:
         name += f"-{rng.randrange(10, 99)}"
     return name
 
 
-# ============================== Состояние сессии ==============================
+# ============================== Применение изменений ==============================
 
-def save_state():
-    """Атомарная запись в /run. Пусто — файл удаляется."""
-    try:
-        if not _session_macs and not _session_hostname and not _session_ips:
-            clear_state()
-            return
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"macs": _session_macs, "hostname": _session_hostname,
-                       "ips": sorted(_session_ips)}, f)
-        os.replace(tmp, STATE_FILE)
-    except OSError as e:
-        log(f"ВНИМАНИЕ: состояние не сохранено: {e}")
+def set_mac(iface: str, mac: str) -> str:
+    """Установить MAC-адрес с повторными попытками.
 
-
-def load_state():
-    try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _adopt_state(st):
-    """Загрузить состояние прошлой сессии в память (после подтверждения)."""
-    for iface, mac in (st.get("macs") or {}).items():
-        _session_macs.setdefault(iface, mac)
-    for iface in (st.get("ips") or []):
-        _session_ips.add(iface)
-    global _session_hostname
-    if st.get("hostname") and _session_hostname is None:
-        _session_hostname = st["hostname"]
-
-
-def clear_state():
-    try:
-        os.remove(STATE_FILE)
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        log(f"ВНИМАНИЕ: не удалось удалить {STATE_FILE}: {e}")
-
-
-def remember_original(iface):
-    if iface not in _session_macs:
-        _session_macs[iface] = read_mac(iface)
-        save_state()
-
-
-def restore_session_macs():
-    """Идемпотентный откат MAC. Вызывается при выходе и через atexit."""
-    for iface, mac in list(_session_macs.items()):
-        try:
-            cur = read_mac(iface)
-        except OSError:
-            log(f"{iface}: интерфейс исчез — откат невозможен")
-            _session_macs.pop(iface, None)
-            continue
-        if cur == mac:
-            log(f"{iface}: MAC уже исходный ({mac})")
-        else:
-            try:
-                applied = set_mac(iface, mac)
-            except RuntimeError as e:
-                applied = None
-                log(f"ОШИБКА отката {iface}: {e}")
-            if applied == mac:
-                log(f"Откат MAC {iface}: {cur} -> {applied}")
-            else:
-                log(f"ОШИБКА отката {iface}: верни вручную: "
-                    f"ip link set {iface} down && "
-                    f"ip link set {iface} address {mac} && "
-                    f"ip link set {iface} up")
-        _session_macs.pop(iface, None)
-    save_state()
-
-
-def restore_hostname():
-    global _session_hostname
-    if _session_hostname and get_hostname() != _session_hostname:
-        try:
-            run(["hostnamectl", "set-hostname", _session_hostname])
-            log(f"Hostname возвращён: {_session_hostname}")
-        except RuntimeError as e:
-            log(f"ОШИБКА отката hostname: {e}")
-    _session_hostname = None
-    save_state()
-
-
-def restore_ips():
-    """Откат IP-изменений сессии (CLI-режим): DHCP renew на затронутых интерфейсах.
-
-    MAC и hostname хранятся в состоянии и откатываются всегда; IP-адрес
-    в CLI-режиме сохраняется до явного --restore — этот откат и есть.
+    Возвращает фактический MAC после применения.
     """
-    ifaces = sorted(_session_ips)
-    if not ifaces:
-        return
-    for iface in ifaces:
-        log(f"DHCP renew {iface} (откат IP)")
-        dhcp_release_renew(iface)
-        log(f"{iface}: IP = {get_ip(iface) or 'не получен'}")
-    _session_ips.clear()
-    save_state()
-
-
-def restore_from_state(interactive=True):
-    """Откат после аварийного завершения (kill -9 и т.п.) или --restore."""
-    st = load_state()
-    if not st or (not st.get("macs") and not st.get("hostname") and not st.get("ips")):
-        log("Сохранённого состояния нет — откатывать нечего")
-        clear_state()
-        return
-    macs = st.get("macs") or {}
-    host = st.get("hostname")
-    ips = st.get("ips") or []
-    print("\nНайдено состояние прошлой сессии (аварийное завершение?):")
-    for iface, mac in macs.items():
-        print(f"  {iface}: исходный MAC {mac}")
-    if host:
-        print(f"  hostname: {host}")
-    for iface in ips:
-        print(f"  {iface}: менялся IP (откат = DHCP renew)")
-    if interactive:
-        ans = input("Восстановить? [Y/n]: ").strip().lower()
-        if ans not in ("", "y", "yes", "д", "да"):
-            log("Откат пропущен, состояние удалено")
-            clear_state()
-            return
-    _adopt_state(st)
-    for iface, mac in macs.items():
-        if not iface_exists(iface):
-            log(f"{iface}: нет такого интерфейса — пропуск")
-            continue
-        try:
-            applied = set_mac(iface, mac)
-            log(f"{iface}: {'OK' if applied == mac else 'НЕ удалось'} ({applied})")
-        except RuntimeError as e:
-            log(f"{iface}: {e}")
-    if host:
-        try:
-            run(["hostnamectl", "set-hostname", host])
-            log(f"Hostname восстановлен: {host}")
-        except RuntimeError as e:
-            log(f"hostname: {e}")
-    # IP: точный откат невозможен (старый адрес не хранится) — DHCP renew
-    for iface in ips:
-        if iface_exists(iface):
-            log(f"DHCP renew {iface} (откат IP)")
-            dhcp_release_renew(iface)
-            log(f"{iface}: IP = {get_ip(iface) or 'не получен'}")
-    clear_state()
-
-
-# ============================== Применение ==============================
-
-def set_mac(iface, mac):
-    """down -> address -> up, 3 попытки (дефект rtw88 и подобных)."""
     mac = mac.lower()
-    was_up = iface_admin_up(iface)
-    applied = read_mac(iface)
-    last_err = None
-    for attempt in range(3):
-        if applied == mac:
-            return applied
+    was_up = iface_is_up(iface)
+    current = read_mac(iface)
+
+    for attempt in range(SET_MAC_RETRIES):
+        if current == mac:
+            return current
         try:
             if was_up or attempt:
                 run(["ip", "link", "set", iface, "down"], check=False)
             run(["ip", "link", "set", iface, "address", mac])
-        except RuntimeError as e:
-            last_err = e
+        except RuntimeError:
+            pass
         finally:
             if was_up:
                 run(["ip", "link", "set", iface, "up"], check=False)
-        time.sleep(0.4 + 0.2 * attempt)
-        applied = read_mac(iface)
-    if applied != mac and last_err:
-        log(f"ВНИМАНИЕ: {last_err}")
-    return applied
+
+        time.sleep(SET_MAC_BASE_DELAY + SET_MAC_DELAY_STEP * attempt)
+        current = read_mac(iface)
+
+    return current
 
 
-def apply_hostname(name):
-    global _session_hostname
-    if _session_hostname is None:
-        _session_hostname = get_hostname()
+def apply_hostname(name: str) -> None:
+    """Установить hostname и запомнить исходный для отката."""
+    if _session.original_hostname is None:
+        _session.original_hostname = get_hostname()
     run(["hostnamectl", "set-hostname", name])
-    save_state()
+    _session.save()
 
 
-def set_ip(iface, cidr, keep_others=False):
-    """Статический IPv4.
+def set_ip(iface: str, cidr: str, *, keep_others: bool = False) -> None:
+    """Установить статический IPv4-адрес.
 
-    По умолчанию удаляет ВСЕ текущие IPv4 (flush) и ставит новый.
-    keep_others=True — заменяет только глобальный (DHCP/RA) адрес,
-    вручную добавленные secondary-адреса сохраняются.
+    keep_others=True: удалить только global-адреса, secondary сохранить.
+    keep_others=False: flush всех IPv4.
     """
     try:
         addr = ipaddress.ip_interface(cidr)
     except ValueError:
-        raise ValueError(f"неверный IP/маска: {cidr}")
+        raise ValueError(f"неверный адрес: {cidr}")
     if addr.version != 4:
         raise ValueError("поддерживается только IPv4")
+
     if keep_others:
         removed = 0
-        for a, kind in get_ipv4_list(iface):
-            if kind == "global":
-                run(["ip", "addr", "del", a, "dev", iface], check=False)
+        for info in get_ipv4_list(iface):
+            if info.kind == "global":
+                run(["ip", "addr", "del", info.address, "dev", iface], check=False)
                 removed += 1
-        log(f"Удалено глобальных IPv4: {removed} (secondary сохранены)")
+        log(f"удалено global IPv4: {removed} (secondary сохранены)")
     else:
         run(["ip", "-4", "addr", "flush", "dev", iface])
+
     run(["ip", "addr", "add", str(addr), "dev", iface])
-    _session_ips.add(iface)
-    save_state()
+    _session.modified_ips.add(iface)
+    _session.save()
 
 
-def dhcp_release_renew(iface):
-    """NM → reconnect через nmcli; иначе dhcpcd/dhclient."""
+def dhcp_release_renew(iface: str) -> None:
+    """DHCP renew: NM → nmcli; иначе dhcpcd/dhclient."""
     if nm_managed(iface):
-        log("DHCP через NetworkManager (disconnect/connect)")
+        log("DHCP через NetworkManager (disconnect → connect)")
         run(["nmcli", "device", "disconnect", iface], check=False)
         time.sleep(1)
         run(["nmcli", "device", "connect", iface], check=False)
         return
+
     if shutil.which("dhcpcd"):
         run(["dhcpcd", "-x", "-4", iface], check=False)
         time.sleep(1)
@@ -636,84 +580,284 @@ def dhcp_release_renew(iface):
         run(["dhclient", "-r", iface], check=False)
         run(["dhclient", iface], check=False, timeout=60)
     else:
-        log("ВНИМАНИЕ: нет dhcpcd/dhclient, NM не управляет — renew невозможен")
+        log_warn("нет dhcpcd/dhclient, NM не управляет — renew невозможен")
+
+
+# ============================== Статус ==============================
+
+def status_report(iface: str) -> None:
+    """Полная информация об идентичности интерфейса."""
+    print(f"\n{C_INDIGO}═══ {iface} ═══{C_RESET}")
+    try:
+        mac = read_mac(iface)
+        print(f"  MAC:      {mac}")
+        hw = perm_mac(iface)
+        if hw:
+            suffix = "" if hw == mac else f"  {C_YELLOW}(отличается — смена MAC активна){C_RESET}"
+            print(f"  HW MAC:   {hw}{suffix}")
+    except OSError as e:
+        print(f"  MAC:      н/д ({e})")
+
+    addrs = get_ipv4_list(iface)
+    if addrs:
+        for info in addrs:
+            tag = "" if info.kind == "global" else f"  {C_TEXT}[добавлен вручную]{C_RESET}"
+            print(f"  IPv4:     {info.address}{tag}")
+    else:
+        print("  IPv4:     нет")
+
+    print(f"  hostname: {get_hostname()}")
+
+    states = nm_states()
+    nm_state = states.get(iface)
+    if nm_state not in (None, "unmanaged", "unavailable"):
+        print(f"  NM:       управляется ({nm_state})")
+    else:
+        print("  NM:       не управляется")
+
+
+# ============================== Откат ==============================
+
+def restore_macs() -> None:
+    """Откатить все MAC-адреса к исходным."""
+    for iface, original_mac in list(_session.original_macs.items()):
+        try:
+            current = read_mac(iface)
+        except OSError:
+            log_warn(f"{iface}: интерфейс исчез — откат невозможен")
+            _session.original_macs.pop(iface, None)
+            continue
+
+        if current == original_mac:
+            log(f"{iface}: MAC уже исходный ({original_mac})")
+            _session.original_macs.pop(iface, None)
+            continue
+
+        applied = set_mac(iface, original_mac)
+        if applied == original_mac:
+            log_ok(f"{iface}: откат MAC {current} → {applied}")
+        else:
+            log_warn(f"{iface}: откат не удался — выполните вручную:")
+            log_warn(f"  ip link set {iface} down && ip link set {iface} address {original_mac} && ip link set {iface} up")
+        _session.original_macs.pop(iface, None)
+
+    _session.save()
+
+
+def restore_hostname() -> None:
+    """Вернуть исходный hostname."""
+    if _session.original_hostname and get_hostname() != _session.original_hostname:
+        try:
+            run(["hostnamectl", "set-hostname", _session.original_hostname])
+            log_ok(f"hostname возвращён: {_session.original_hostname}")
+        except RuntimeError as e:
+            log_warn(f"откат hostname: {e}")
+    _session.original_hostname = None
+    _session.save()
+
+
+def restore_ips() -> None:
+    """Откат IP: DHCP renew на затронутых интерфейсах."""
+    if not _session.modified_ips:
+        return
+    for iface in sorted(_session.modified_ips):
+        log(f"DHCP renew {iface} (откат IP)")
+        dhcp_release_renew(iface)
+        ip = get_ip(iface) or "не получен"
+        log_ok(f"{iface}: IP = {ip}")
+    _session.modified_ips.clear()
+    _session.save()
+
+
+def restore_all() -> None:
+    """Полный откат: MAC + hostname + IP."""
+    restore_macs()
+    restore_hostname()
+    restore_ips()
+
+
+def restore_from_saved(*, interactive: bool = True) -> None:
+    """Откат из сохранённого состояния (после аварийного завершения или --restore)."""
+    data = _session.load()
+    if not data or not (data.get("macs") or data.get("hostname") or data.get("ips")):
+        log("сохранённого состояния нет — откатывать нечего")
+        _session.clear_file()
+        return
+
+    macs = data.get("macs") or {}
+    hostname = data.get("hostname")
+    ips = data.get("ips") or []
+
+    print(f"\n{C_YELLOW}Найдено состояние прошлой сессии:{C_RESET}")
+    for iface, mac in macs.items():
+        print(f"  {iface}: исходный MAC {mac}")
+    if hostname:
+        print(f"  hostname: {hostname}")
+    for iface in ips:
+        print(f"  {iface}: IP (откат = DHCP renew)")
+
+    if interactive:
+        answer = input("Восстановить? [Y/n]: ").strip().lower()
+        if answer not in ("", "y", "yes", "д", "да"):
+            log("откат пропущен, состояние удалено")
+            _session.clear_file()
+            return
+
+    _session.adopt(data)
+
+    # Откат MAC
+    for iface, mac in macs.items():
+        if not iface_exists(iface):
+            log_warn(f"{iface}: интерфейс не найден — пропуск")
+            continue
+        try:
+            applied = set_mac(iface, mac)
+            status = "OK" if applied == mac else "НЕ УДАЛОСЬ"
+            log(f"{iface}: {status} (MAC = {applied})")
+        except RuntimeError as e:
+            log_warn(f"{iface}: {e}")
+
+    # Откат hostname
+    if hostname:
+        try:
+            run(["hostnamectl", "set-hostname", hostname])
+            log_ok(f"hostname восстановлен: {hostname}")
+        except RuntimeError as e:
+            log_warn(f"hostname: {e}")
+
+    # Откат IP
+    for iface in ips:
+        if iface_exists(iface):
+            log(f"DHCP renew {iface}")
+            dhcp_release_renew(iface)
+            log_ok(f"{iface}: IP = {get_ip(iface) or 'не получен'}")
+
+    _session.clear_file()
+
+
+def remember_original(iface: str) -> None:
+    """Запомнить исходный MAC интерфейса (если ещё не запомнен)."""
+    if iface not in _session.original_macs:
+        _session.original_macs[iface] = read_mac(iface)
+        _session.save()
 
 
 # ============================== Ротация ==============================
 
-def rotate_mac_loop(iface, interval, renew=False):
+def rotate_mac_loop(iface: str, interval: int, *, renew: bool = False) -> None:
+    """Циклическая смена MAC с заданным интервалом."""
     remember_original(iface)
-    orig = read_mac(iface)
-    managed = nm_managed(iface)
-    print(f"\n=== Ротация MAC {iface}: каждые {interval}с ===")
-    log(f"Исходный MAC: {orig}; Ctrl+C — стоп + откат")
-    if managed:
-        log("NetworkManager: временно managed=no (иначе NM перетрёт MAC)")
+    original = read_mac(iface)
+    was_managed = nm_managed(iface)
+
+    print(f"\n{C_INDIGO}═══ Ротация MAC {iface}: каждые {interval}с ═══{C_RESET}")
+    log(f"исходный MAC: {original}")
+    log("Ctrl+C — остановка + откат")
+
+    if was_managed:
+        log("NM: временно managed=no (иначе NM перетрёт MAC)")
         run(["nmcli", "device", "set", iface, "managed", "no"], check=False)
 
-    # ВАЖНО: сохраняем и потом восстанавливаем прежние обработчики,
-    # иначе Ctrl+C в главном меню перестанет работать после ротации.
+    # Сохраняем и восстанавливаем обработчики сигналов
     old_handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
-    stop = False
+    stop_flag = False
 
-    def handle_signal(signum, frame):
-        nonlocal stop
-        stop = True
+    def _signal_handler(signum: int, _frame) -> None:
+        nonlocal stop_flag
+        stop_flag = True
         log(f"{signal.Signals(signum).name}: останавливаюсь")
 
-    for s in old_handlers:
-        signal.signal(s, handle_signal)
+    for sig in old_handlers:
+        signal.signal(sig, _signal_handler)
 
     rng = random.SystemRandom()
-    n = fails = 0
+    success_count = 0
+    fail_streak = 0
+
     try:
-        while not stop:
-            new = gen_mac(rng, avoid=orig)
-            applied = set_mac(iface, new)
-            if applied == new:
-                n += 1
-                fails = 0
-                log(f"#{n}: MAC = {applied}")
+        while not stop_flag:
+            new_mac = gen_mac(rng, avoid=original)
+            applied = set_mac(iface, new_mac)
+
+            if applied == new_mac:
+                success_count += 1
+                fail_streak = 0
+                log(f"#{success_count}: MAC = {applied}")
             else:
-                fails += 1
-                log(f"ВНИМАНИЕ: драйвер вернул {applied}, ожидался {new} ({fails}/5)")
-                if fails >= 5:
-                    log("5 неудач подряд — останавливаюсь")
+                fail_streak += 1
+                log_warn(f"драйвер вернул {applied}, ожидался {new_mac} ({fail_streak}/{ROTATE_FAIL_LIMIT})")
+                if fail_streak >= ROTATE_FAIL_LIMIT:
+                    log(f"{ROTATE_FAIL_LIMIT} неудач подряд — остановка")
                     break
-            if renew and not stop:
+
+            if renew and not stop_flag:
                 dhcp_release_renew(iface)
-            for _ in range(int(interval * 10)):
-                if stop:
-                    break
-                time.sleep(0.1)
+
+            # Дробный сон с возможностью прерывания
+            _interruptible_sleep(interval, lambda: stop_flag)
+
     finally:
-        for s, h in old_handlers.items():
-            signal.signal(s, h)
-        set_mac(iface, orig)
-        if managed:
+        # Восстановить обработчики
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+        # Откат
+        set_mac(iface, original)
+        if was_managed:
             run(["nmcli", "device", "set", iface, "managed", "yes"], check=False)
-        log(f"Откат: MAC = {read_mac(iface)}; успешных ротаций: {n}")
+        log_ok(f"откат: MAC = {read_mac(iface)}; успешных ротаций: {success_count}")
 
 
-# ============================== Меню ==============================
+def _interruptible_sleep(seconds: float, stop_check: callable) -> None:
+    """Сон с возможностью прерывания через stop_check()."""
+    steps = int(seconds * 10)
+    for _ in range(steps):
+        if stop_check():
+            break
+        time.sleep(0.1)
 
-def select_interface():
+
+# ============================== Интерактивное меню ==============================
+
+def _input_choice(prompt: str, valid: set[str]) -> Optional[str]:
+    """Запрос выбора с валидацией. None если пустой ввод."""
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return None
+        if raw in valid:
+            return raw
+        print(f"  допустимые значения: {', '.join(sorted(valid))}")
+
+
+def _input_yes_no(prompt: str, default: bool = False) -> bool:
+    """Да/Нет вопрос."""
+    suffix = "[Y/n]" if default else "[y/N]"
+    raw = input(f"{prompt} {suffix}: ").strip().lower()
+    if not raw:
+        return default
+    return raw in ("y", "yes", "д", "да")
+
+
+def select_interface() -> Optional[str]:
+    """Выбор интерфейса из списка. None = отмена."""
     ifaces = list_interfaces()
     if not ifaces:
-        die("не найдено сетевых интерфейсов")
+        die("сетевые интерфейсы не найдены")
+
     states = nm_states()
-    print("\nДоступные интерфейсы:")
+    print(f"\n{C_INDIGO}Доступные интерфейсы:{C_RESET}")
     for i, iface in enumerate(ifaces, 1):
         try:
             mac = read_mac(iface)
         except OSError:
             mac = "n/a"
         ip = get_ip(iface) or "нет IP"
-        tag = " [NM]" if states.get(iface) not in (None, "unmanaged", "unavailable") else ""
-        print(f"  {i}. {iface:12} MAC={mac}  IP={ip}{tag}")
+        tag = f" {C_GREEN}[NM]{C_RESET}" if states.get(iface) not in (None, "unmanaged", "unavailable") else ""
+        print(f"  {i}. {iface:<12} MAC={mac}  IP={ip}{tag}")
     print("  0. Назад")
+
     while True:
-        raw = input("\nНомер: ").strip()
+        raw = input("\n  номер: ").strip()
         if raw == "0":
             return None
         try:
@@ -722,231 +866,290 @@ def select_interface():
                 return ifaces[n - 1]
         except ValueError:
             pass
-        print(f"Введи число 0–{len(ifaces)}")
+        print(f"  введите число 0–{len(ifaces)}")
 
 
-def change_mac_menu(iface):
-    print(f"\n=== Смена MAC {iface} ===")
-    print(f"Текущий MAC: {read_mac(iface)}")
+def menu_change_mac(iface: str) -> None:
+    """Меню смены MAC-адреса."""
+    print(f"\n{C_INDIGO}═══ Смена MAC: {iface} ═══{C_RESET}")
+    print(f"  текущий MAC: {read_mac(iface)}")
     if nm_managed(iface):
-        log("NM управляет интерфейсом — при reconnect MAC может сброситься")
+        log_warn("NM управляет интерфейсом — при reconnect MAC может сброситься")
+
     print("  1. Случайный (unicast, locally administered)")
     print("  2. Ввести вручную")
-    choice = input("\nВыбор (1-2): ").strip()
+
+    choice = _input_choice("  выбор: ", {"1", "2"})
+    if not choice:
+        log("отменено")
+        return
+
     rng = random.SystemRandom()
     if choice == "1":
-        new = gen_mac(rng, avoid=read_mac(iface))
-    elif choice == "2":
-        new = normalize_mac(input("MAC (xx:xx:xx:xx:xx:xx): "))
-        if not new:
-            raise ValueError("нужен unicast, не нулевой, формат xx:xx:xx:xx:xx:xx")
-        if not int(new[:2], 16) & 0x02:
-            log("Замечание: это OUI вендора (бит locally administered не установлен)")
+        new_mac = gen_mac(rng, avoid=read_mac(iface))
     else:
-        log("Отменено")
-        return
+        raw_mac = input("  MAC (xx:xx:xx:xx:xx:xx): ")
+        new_mac = normalize_mac(raw_mac)
+        if not new_mac:
+            log_warn("невалидный MAC (unicast, не нулевой, формат xx:xx:xx:xx:xx:xx)")
+            return
+        if not int(new_mac[:2], 16) & 0x02:
+            log("замечание: OUI вендора (бит locally administered не установлен)")
+
     remember_original(iface)
-    applied = set_mac(iface, new)
-    if applied == new:
-        log(f"MAC изменён: {applied}")
+    applied = set_mac(iface, new_mac)
+    if applied == new_mac:
+        log_ok(f"MAC изменён: {applied}")
     else:
-        log(f"ВНИМАНИЕ: драйвер вернул {applied}, ожидался {new}")
+        log_warn(f"драйвер вернул {applied}, ожидался {new_mac}")
 
 
-def change_hostname_menu():
-    print(f"\n=== Смена hostname ===")
-    print(f"Текущий hostname: {get_hostname()}")
+def menu_change_hostname() -> None:
+    """Меню смены hostname."""
+    print(f"\n{C_INDIGO}═══ Смена hostname ═══{C_RESET}")
+    print(f"  текущий: {get_hostname()}")
     print("  1. Случайный")
     print("  2. Ввести вручную")
-    choice = input("\nВыбор (1-2): ").strip()
-    if choice == "1":
-        new = gen_hostname(random.SystemRandom())
-    elif choice == "2":
-        new = normalize_hostname(input("Hostname: "))
-        if not new:
-            raise ValueError("RFC 1123: a-z, 0-9, '-', без дефиса по краям, <=63 на метку")
-    else:
-        log("Отменено")
+
+    choice = _input_choice("  выбор: ", {"1", "2"})
+    if not choice:
+        log("отменено")
         return
-    apply_hostname(new)
-    log(f"Hostname изменён: {new}")
+
+    if choice == "1":
+        new_name = gen_hostname(random.SystemRandom())
+    else:
+        raw = input("  hostname: ")
+        new_name = normalize_hostname(raw)
+        if not new_name:
+            log_warn("невалидный hostname (RFC 1123: a-z, 0-9, '-', <=63 на метку)")
+            return
+
+    apply_hostname(new_name)
+    log_ok(f"hostname: {new_name}")
 
 
-def change_ip_menu(iface):
-    print(f"\n=== Смена IP {iface} ===")
-    print(f"Текущий IP: {get_ip(iface) or 'нет'}")
+def menu_change_ip(iface: str) -> None:
+    """Меню смены IP-адреса."""
+    print(f"\n{C_INDIGO}═══ Смена IP: {iface} ═══{C_RESET}")
+    print(f"  текущий IP: {get_ip(iface) or 'нет'}")
     print("  1. Статический IP")
     print("  2. DHCP (release + renew)")
-    choice = input("\nВыбор (1-2): ").strip()
+
+    choice = _input_choice("  выбор: ", {"1", "2"})
+    if not choice:
+        log("отменено")
+        return
+
     if choice == "1":
-        cidr = input("IP с маской (192.168.1.100/24): ").strip()
-        keep = input("Сохранить прочие IPv4-адреса (secondary)? [y/N]: ").strip().lower() \
-            in ("y", "yes", "д", "да")
-        set_ip(iface, cidr, keep_others=keep)
-        log(f"IP установлен: {cidr}" +
-            (" (прочие IPv4 сохранены)" if keep else " (все прежние IPv4 удалены)"))
-    elif choice == "2":
-        dhcp_release_renew(iface)
-        log(f"DHCP renew: IP = {get_ip(iface) or 'не получен'}")
+        cidr = input("  IP/маска (192.168.1.100/24): ").strip()
+        keep = _input_yes_no("  сохранить прочие IPv4 (secondary)?", default=False)
+        try:
+            set_ip(iface, cidr, keep_others=keep)
+            suffix = " (secondary сохранены)" if keep else " (все прежние IPv4 удалены)"
+            log_ok(f"IP установлен: {cidr}{suffix}")
+        except ValueError as e:
+            log_warn(str(e))
     else:
-        log("Отменено")
+        dhcp_release_renew(iface)
+        ip = get_ip(iface) or "не получен"
+        log_ok(f"DHCP renew: IP = {ip}")
 
 
-def main_menu():
-    global _auto_restore
-    for line in banner(version=VERSION):
+def menu_rotate(iface: str) -> None:
+    """Меню ротации MAC."""
+    try:
+        raw = input("  интервал (сек, >=5): ").strip()
+        interval = int(raw)
+        if interval < ROTATE_MIN_INTERVAL:
+            raise ValueError(f"минимальный интервал: {ROTATE_MIN_INTERVAL}с")
+    except ValueError as e:
+        log_warn(str(e))
+        return
+
+    renew = _input_yes_no("  DHCP renew после каждой смены?", default=False)
+    rotate_mac_loop(iface, interval, renew=renew)
+
+
+def main_menu() -> None:
+    """Главное интерактивное меню."""
+    for line in render_banner(version=f"v{VERSION}"):
         print(line, flush=True)
+
     need_root()
-    _auto_restore = True
-    if load_state():
-        restore_from_state(interactive=True)
+    _session.auto_restore = True
+
+    if _session.load():
+        restore_from_saved(interactive=True)
+
+    actions = {
+        "1": ("Смена MAC", lambda: _with_iface(menu_change_mac)),
+        "2": ("Смена hostname", menu_change_hostname),
+        "3": ("Смена IP", lambda: _with_iface(menu_change_ip)),
+        "4": ("Ротация MAC", lambda: _with_iface(menu_rotate)),
+        "5": ("Откатить всё", _do_full_restore),
+        "6": ("Статус интерфейса", lambda: _with_iface(status_report)),
+    }
 
     while True:
-        print(f"\n{MAEL_INDIGO}=== ГЛАВНОЕ МЕНЮ ==={MAEL_RESET}")
-        print("  1. Смена MAC")
-        print("  2. Смена hostname")
-        print("  3. Смена IP")
-        print("  4. Ротация MAC по интервалу")
-        print("  5. Откатить всё сейчас (MAC + hostname + IP)")
-        print("  6. Статус идентичности интерфейса")
+        print(f"\n{C_INDIGO}═══ ГЛАВНОЕ МЕНЮ ═══{C_RESET}")
+        for key, (label, _) in actions.items():
+            print(f"  {key}. {label}")
         print("  0. Выход (с откатом MAC)")
-        choice = input("\nВыбор: ").strip()
+
+        choice = input("\n  выбор: ").strip()
 
         if choice == "0":
-            restore_session_macs()
-            if _session_hostname and get_hostname() != _session_hostname:
-                ans = input(f"Вернуть исходный hostname '{_session_hostname}'? [y/N]: ")
-                if ans.strip().lower() in ("y", "yes", "д", "да"):
-                    restore_hostname()
-                else:
-                    log(f"Hostname оставлен: {get_hostname()} (откат позже: --restore)")
-            save_state()
-            log("Выход")
+            _handle_exit()
             break
 
-        if choice not in ("1", "2", "3", "4", "5", "6"):
-            log("Неверный выбор")
-            continue
+        if choice in actions:
+            try:
+                _, action = actions[choice]
+                action()
+            except (ValueError, RuntimeError) as e:
+                log_warn(f"{e}")
+        else:
+            log("неверный выбор")
 
-        try:
-            if choice == "2":
-                change_hostname_menu()
-                continue
-            if choice == "5":
-                restore_session_macs()
-                restore_hostname()
-                restore_ips()
-                continue
-            if choice == "6":
-                iface = select_interface()
-                if iface:
-                    status_report(iface)
-                continue
-            iface = select_interface()
-            if not iface:
-                continue
-            if choice == "1":
-                change_mac_menu(iface)
-            elif choice == "3":
-                change_ip_menu(iface)
-            elif choice == "4":
-                interval = int(input("Интервал ротации (сек, >=5): ").strip())
-                if interval < 5:
-                    raise ValueError("интервал < 5с запрещён (MAC-шторм рвёт ассоциацию)")
-                renew = input("DHCP renew после каждой смены? [y/N]: ").strip().lower() \
-                    in ("y", "yes", "д", "да")
-                rotate_mac_loop(iface, interval, renew)
-        except (ValueError, RuntimeError) as e:
-            log(f"ОШИБКА: {e}")   # не убиваем скрипт из-за опечатки
+
+def _with_iface(action: callable) -> None:
+    """Выполнить действие после выбора интерфейса."""
+    iface = select_interface()
+    if iface:
+        action(iface)
+
+
+def _do_full_restore() -> None:
+    restore_all()
+
+
+def _handle_exit() -> None:
+    """Обработка выхода из интерактивного меню."""
+    restore_macs()
+
+    if _session.original_hostname and get_hostname() != _session.original_hostname:
+        if _input_yes_no(f"вернуть hostname '{_session.original_hostname}'?", default=False):
+            restore_hostname()
+        else:
+            log(f"hostname оставлен: {get_hostname()} (откат: grimmac.py --restore)")
+
+    _session.save()
+    log("выход")
 
 
 # ============================== CLI ==============================
 
-def parse_args():
-    p = argparse.ArgumentParser(
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
         prog="grimmac",
         description="GRIMMAC — смена MAC / hostname / IP, ротация MAC.",
         epilog="Без аргументов — интерактивное меню.",
-        formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--version", action="version", version=f"GRIMMAC {VERSION}")
-    p.add_argument("-i", "--iface", help="сетевой интерфейс")
-    p.add_argument("-m", "--mac", metavar="RANDOM|XX:XX:XX:XX:XX:XX", help="сменить MAC")
-    p.add_argument("-H", "--hostname", metavar="RANDOM|NAME", help="сменить hostname")
-    p.add_argument("--ip", metavar="A.B.C.D/PREFIX", help="статический IPv4")
-    p.add_argument("--dhcp", action="store_true", help="DHCP release + renew")
-    p.add_argument("-r", "--rotate", type=int, metavar="SEC", help="ротация MAC, сек >=5")
-    p.add_argument("--renew", action="store_true", help="DHCP renew при ротации")
-    p.add_argument("-l", "--list", action="store_true", help="список интерфейсов")
-    p.add_argument("--status", action="store_true",
-                   help="полная идентичность интерфейса (MAC, IPv4, hostname, NM)")
-    p.add_argument("--keep-others", action="store_true",
-                   help="с --ip: не удалять прочие IPv4 (secondary)")
-    p.add_argument("--restore", action="store_true", help="откат из сохранённого состояния")
-    return p.parse_args()
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"GRIMMAC {VERSION}")
+    parser.add_argument("-i", "--iface", metavar="IFACE", help="сетевой интерфейс")
+    parser.add_argument("-m", "--mac", metavar="MAC", help="сменить MAC (random или xx:xx:xx:xx:xx:xx)")
+    parser.add_argument("-H", "--hostname", metavar="NAME", help="сменить hostname (random или имя)")
+    parser.add_argument("--ip", metavar="CIDR", help="статический IPv4 (A.B.C.D/prefix)")
+    parser.add_argument("--dhcp", action="store_true", help="DHCP release + renew")
+    parser.add_argument("-r", "--rotate", type=int, metavar="SEC",
+                        help=f"ротация MAC, интервал >= {ROTATE_MIN_INTERVAL}с")
+    parser.add_argument("--renew", action="store_true", help="DHCP renew при ротации")
+    parser.add_argument("-l", "--list", action="store_true", help="список интерфейсов")
+    parser.add_argument("--status", action="store_true",
+                        help="полная идентичность интерфейса")
+    parser.add_argument("--keep-others", action="store_true",
+                        help="с --ip: сохранить прочие IPv4 (secondary)")
+    parser.add_argument("--restore", action="store_true",
+                        help="откат из сохранённого состояния")
+    return parser
 
 
-def require_iface(name):
+def require_iface(name: Optional[str]) -> str:
     if not name:
-        die("нужен -i/--iface")
+        die("укажите интерфейс: -i/--iface")
     if not iface_exists(name):
         die(f"интерфейс не найден: {name}")
     return name
 
 
-def cli_mode(args):
-    if args.list:
-        for iface in list_interfaces():
-            try:
-                mac = read_mac(iface)
-            except OSError:
-                mac = "n/a"
-            hw = perm_mac(iface)
-            print(f"{iface:12} MAC={mac}  IP={get_ip(iface) or '-'}"
-                  + (f"  HW={hw}" if hw and hw != mac else ""))
-        return
+def cli_list() -> None:
+    """Вывести список интерфейсов."""
+    for iface in list_interfaces():
+        try:
+            mac = read_mac(iface)
+        except OSError:
+            mac = "n/a"
+        hw = perm_mac(iface)
+        ip = get_ip(iface) or "-"
+        hw_suffix = f"  HW={hw}" if hw and hw != mac else ""
+        print(f"{iface:<12} MAC={mac}  IP={ip}{hw_suffix}")
 
+
+def cli_mode(args: argparse.Namespace) -> None:
+    """Неинтерактивный режим."""
+    # Информационные команды (не требуют root)
+    if args.list:
+        cli_list()
+        return
     if args.status:
         iface = require_iface(args.iface)
         status_report(iface)
         return
 
     need_root()
+
     if args.restore:
-        restore_from_state(interactive=False)
+        restore_from_saved(interactive=False)
         return
 
     rng = random.SystemRandom()
+    performed_action = False
+
+    # Ротация
     if args.rotate is not None:
         iface = require_iface(args.iface)
-        if args.rotate < 5:
-            die("интервал < 5с запрещён")
+        if args.rotate < ROTATE_MIN_INTERVAL:
+            die(f"интервал < {ROTATE_MIN_INTERVAL}с запрещён")
         rotate_mac_loop(iface, args.rotate, renew=args.renew)
         return
 
-    done = False
+    # MAC
     if args.mac:
         iface = require_iface(args.iface)
         if args.mac.lower() == "random":
-            new = gen_mac(rng, avoid=read_mac(iface))
+            new_mac = gen_mac(rng, avoid=read_mac(iface))
         else:
-            new = normalize_mac(args.mac)
-            if not new:
+            new_mac = normalize_mac(args.mac)
+            if not new_mac:
                 die("неверный MAC (unicast, не нулевой, xx:xx:xx:xx:xx:xx)")
         remember_original(iface)
-        applied = set_mac(iface, new)
-        log(f"MAC {iface}: {applied}" + ("" if applied == new else f" (ожидался {new})"))
-        done = True
+        applied = set_mac(iface, new_mac)
+        suffix = "" if applied == new_mac else f" (ожидался {new_mac})"
+        log_ok(f"MAC {iface}: {applied}{suffix}")
+        performed_action = True
+
+    # IP
     if args.ip:
         iface = require_iface(args.iface)
-        set_ip(iface, args.ip, keep_others=args.keep_others)
-        log(f"IP {iface}: {args.ip}" +
-            (" (прочие IPv4 сохранены)" if args.keep_others else " (все прежние IPv4 удалены)"))
-        done = True
+        try:
+            set_ip(iface, args.ip, keep_others=args.keep_others)
+            suffix = " (secondary сохранены)" if args.keep_others else " (все прежние IPv4 удалены)"
+            log_ok(f"IP {iface}: {args.ip}{suffix}")
+        except ValueError as e:
+            die(str(e))
+        performed_action = True
+
+    # DHCP
     if args.dhcp:
         iface = require_iface(args.iface)
         dhcp_release_renew(iface)
-        log(f"DHCP {iface}: {get_ip(iface) or 'не получен'}")
-        done = True
+        ip = get_ip(iface) or "не получен"
+        log_ok(f"DHCP {iface}: {ip}")
+        performed_action = True
+
+    # Hostname
     if args.hostname:
         if args.hostname.lower() == "random":
             name = gen_hostname(rng)
@@ -955,45 +1158,51 @@ def cli_mode(args):
             if not name:
                 die("неверный hostname (RFC 1123)")
         apply_hostname(name)
-        log(f"Hostname: {name}")
-        done = True
+        log_ok(f"hostname: {name}")
+        performed_action = True
 
-    if not done:
-        die("нет действия: -m / -H / --ip / --dhcp / -r (или без аргументов — меню)")
-    # CLI-режим: изменения сохраняются; IP-откат (DHCP renew) — через --restore
-    if _session_ips:
-        log(f"Затронуты IP-интерфейсы: {', '.join(sorted(_session_ips))} "
-            f"(откат IP: grimmac.py --restore)")
-    log("Готово. Откат: grimmac.py --restore")
+    if not performed_action:
+        die("нет действия. Используйте: -m / -H / --ip / --dhcp / -r (или без аргументов — меню)")
+
+    # Подсказка по откату
+    if _session.modified_ips:
+        ifaces_str = ", ".join(sorted(_session.modified_ips))
+        log(f"IP-интерфейсы: {ifaces_str} (откат: grimmac.py --restore)")
+    log("готово. Откат: grimmac.py --restore")
 
 
-def main():
-    args = parse_args()
-    menu = not any((args.list, args.restore, args.status, args.mac, args.hostname,
-                    args.ip, args.dhcp, args.rotate is not None))
-    if menu:
+# ============================== Entry point ==============================
+
+def _cleanup() -> None:
+    """Atexit: откат MAC в интерактивном режиме."""
+    if _session.auto_restore:
+        restore_macs()
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+
+    is_menu = not any((
+        args.list, args.restore, args.status,
+        args.mac, args.hostname, args.ip, args.dhcp,
+        args.rotate is not None,
+    ))
+
+    if is_menu:
         main_menu()
     else:
         cli_mode(args)
 
 
-def _cleanup():
-    # Страховка для интерактивного режима: Ctrl+C / исключение / SIGTERM.
-    # В CLI-режиме изменения должны пережить выход — откат только по --restore.
-    if _auto_restore:
-        restore_session_macs()
-
-
 if __name__ == "__main__":
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
-    # SIGTERM по умолчанию убивает без atexit — превращаем в SystemExit.
     signal.signal(signal.SIGTERM, lambda s, f: sys.exit(128 + s))
     atexit.register(_cleanup)
     try:
         main()
     except KeyboardInterrupt:
-        print("\n[ОСТАНОВКА] Ctrl+C — откат через atexit...")
+        print(f"\n{C_YELLOW}[ОСТАНОВКА]{C_RESET} Ctrl+C — откат через atexit...")
         sys.exit(130)
     except (ValueError, RuntimeError) as e:
         die(str(e))
